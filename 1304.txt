@@ -1,0 +1,202 @@
+function shareSingleFormToList(e) {
+  // --- 1. CẤU HÌNH ---
+  const CONFIG = {
+    FORM_URL: "https://forms.gle/Rd5Q3i2TAyMQRPnj8",
+    SHEET_NAME: "Sheet1",
+    SENDER_NAME: "Meta Verified", 
+    PHYSICAL_ADDRESS: "1601 Willow Rd.Menlo Park, CA 94025",
+    WEBSITE: "https://www.facebook.com",
+    BATCH_LIMIT: 6,         // Chỉ gửi 6 mail/lần
+    REST_MINUTES: 5,         // Nghỉ giữa các đợt (phút)
+    MIN_SLEEP: 30000,       // 30 giây (Thời gian nghỉ)
+    MAX_SLEEP: 60000,       // 60 giây (Thời gian nghỉ)
+    MAX_EXECUTION_TIME: 280000, // Giới hạn để ngắt script
+    IMAGE_FILE_ID: ""       // Điền ID ảnh nếu có
+  };
+
+  const startTime = new Date().getTime();
+  const userEmail = Session.getActiveUser().getEmail();
+  var props = PropertiesService.getScriptProperties();
+
+  if (e === null) {
+    props.deleteProperty("LAST_SENT_ROW"); 
+    deleteTriggers("shareSingleFormToList"); 
+    Logger.log("🚀 RESET: Bắt đầu từ dòng 2.");
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) return Logger.log("❌ Chạy từ Google Sheet.");
+  
+  var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+  if (!sheet) return Logger.log(`❌ Không tìm "${CONFIG.SHEET_NAME}"`);
+
+  var startRow = Number(props.getProperty("LAST_SENT_ROW")) || 2;
+  var lastRow = sheet.getLastRow();
+
+  if (startRow > lastRow) {
+    props.deleteProperty("LAST_SENT_ROW");
+    Logger.log("🎉 Hoàn tất!");
+    return;
+  }
+
+  Logger.log(`📧 ${userEmail} | Dòng ${startRow}`);
+
+  var rowsToProcess = Math.min(CONFIG.BATCH_LIMIT, lastRow - startRow + 1);
+  var dataRange = sheet.getRange(startRow, 1, rowsToProcess, 7); 
+  var data = dataRange.getValues();
+  var outputStatus = []; 
+  var processedCount = 0;
+  let imageBlob = null;
+
+  // Giữ nguyên logic Drive API
+  if (CONFIG.IMAGE_FILE_ID) {
+    try {
+      const fileId = getFileIdFromUrl(CONFIG.IMAGE_FILE_ID);
+      if (fileId) {
+        imageBlob = DriveApp.getFileById(fileId).getBlob();
+      }
+    } catch (err) {
+      Logger.log("❌ Không tải được ảnh: " + err.message);
+    }
+  }
+
+  for (var i = 0; i < data.length; i++) {
+    if (new Date().getTime() - startTime > CONFIG.MAX_EXECUTION_TIME) {
+      Logger.log("⏳ Hết thời gian.");
+      break; 
+    }
+    var email = data[i][0]?.toString().trim();
+    var pageName = data[i][1]?.toString().trim();
+    var subjectInput = data[i][2]?.toString().trim();
+    var messageTemplate = data[i][3]?.toString().trim();
+    var lineText = data[i][4]?.toString().trim();
+    var currentStatus = data[i][5];
+    
+    var rowStatus = []; 
+
+    if (currentStatus === "✅ Sent") {
+      rowStatus = [currentStatus, data[i][6]]; 
+      outputStatus.push(rowStatus);
+      continue;
+    } 
+    
+    if (!email || !pageName || !subjectInput || !messageTemplate) {
+      rowStatus = ["⚠️ Missing Data", new Date()];
+      outputStatus.push(rowStatus);
+      continue;
+    }
+    
+    if (!subjectInput.includes("[Name]") || !messageTemplate.includes("[Name]")) {
+      rowStatus = ["🚫 Missing [Name]", new Date()];
+      outputStatus.push(rowStatus);
+      continue;
+    }
+
+    try {
+      // --- XỬ LÝ DANH BẠ (PEOPLE API: TÌM TRƯỚC -> TẠO SAU) ---
+      try {
+        let search = People.People.searchContacts({
+          query: email,
+          readMask: 'names,emailAddresses'
+        });
+
+        if (!search.results || search.results.length === 0) {
+          People.People.createContact({
+            names: [{ givenName: pageName }],
+            emailAddresses: [{ value: email }]
+          });
+          Logger.log(`👤 Đã thêm mới danh bạ: ${email}`);
+        } else {
+          Logger.log(`ℹ️ Email ${email} đã có trong danh bạ.`);
+        }
+      } catch (e) {
+        Logger.log(`⚠️ Lỗi danh bạ (bỏ qua): ${e.message}`);
+      }
+
+      // --- LOGIC GỬI MAIL (GIỮ NGUYÊN 100%) ---
+      const cleanTemplate = messageTemplate.replace(/\\n/g, "\n");
+      var finalSubject = subjectInput.replace(/\[Name\]/gi, pageName);
+      var messageBody = cleanTemplate.replace(/\[Name\]/gi, pageName);
+      
+      var formLine = (lineText ? lineText + "\n" : "") + CONFIG.FORM_URL;
+      var randomRef = "REF-" + Math.random().toString(36).substring(2, 8).toUpperCase();
+      
+      var professionalFooter = 
+`------------------------
+🌐 ${CONFIG.WEBSITE}
+📍 ${CONFIG.PHYSICAL_ADDRESS}
+
+Ref ID: ${randomRef} | This message was sent to the administrator associated with ${email}.`;
+
+      var fullMessage = 
+`${messageBody}
+
+${formLine}
+
+${professionalFooter}`;
+
+      const htmlMessage = fullMessage
+        .replace(/\n/g, "<br>");
+
+      MailApp.sendEmail({
+        to: email,
+        subject: finalSubject,
+        body: fullMessage,
+        htmlBody: htmlMessage,
+        name: CONFIG.SENDER_NAME,
+        replyTo: userEmail,
+        attachments: imageBlob ? [imageBlob] : []
+      });
+
+      rowStatus = ["✅ Sent", new Date()];
+      Logger.log(`✅ ${email} | Ref: ${randomRef}`);
+      
+      // 💤 DELAY NGẪU NHIÊN
+      var sleepTime = Math.floor(Math.random() * (CONFIG.MAX_SLEEP - CONFIG.MIN_SLEEP + 1)) + CONFIG.MIN_SLEEP;
+      Utilities.sleep(sleepTime);
+
+    } catch (err) {
+      Logger.log(`❌ ${startRow + i}: ${err.message}`);
+      rowStatus = ["❌ " + err.message.substring(0, 50), new Date()];
+    }
+
+    outputStatus.push(rowStatus);
+    processedCount++;
+  }
+
+  if (outputStatus.length > 0) {
+    sheet.getRange(startRow, 6, outputStatus.length, 2).setValues(outputStatus);
+  }
+  var nextRow = startRow + processedCount;
+    
+  if (nextRow <= lastRow) {
+    props.setProperty("LAST_SENT_ROW", nextRow.toString());
+    
+    deleteTriggers("shareSingleFormToList");
+
+    ScriptApp.newTrigger("shareSingleFormToList")
+  .timeBased()
+  .after(CONFIG.REST_MINUTES * 60 * 1000)
+  .create();
+
+    Logger.log(`⏳ ${processedCount} dòng | Next: ${nextRow} (${CONFIG.REST_MINUTES}phút)`);
+  } else {
+    props.deleteProperty("LAST_SENT_ROW");
+    Logger.log("🎉 HOÀN THÀNH!");
+  }
+}
+
+function deleteTriggers(functionName) {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === functionName) {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+}
+
+function getFileIdFromUrl(url) {
+  if (!url) return null;
+  const match = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
+  return match ? match[1] : null;
+}
